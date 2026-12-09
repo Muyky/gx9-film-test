@@ -45,8 +45,11 @@ FW_FSIZE  = 0x03F9DDB2
 FW_MEMCPY = 0x041B1CB4
 IRQ_LOCK  = 0x04326468
 IRQ_REST  = 0x041B1C30
+DC_CINV   = 0x04326778
 DC_CLEAN  = 0x0432688C
 IC_ALL    = 0x043269A0
+GRAIN_BLUR_FN  = 0x0403BD70
+GRAIN_BLEND_FN = 0x0403BAEE
 
 
 def parse_elf_symbols(path):
@@ -77,6 +80,10 @@ class V4Harness:
         self.handles = {}
         self.next_fd = 100
         self.wb1_calls = 0
+        self.blur_fn_calls = 0
+        self.blur_fn_last_r0 = 0
+        self.blend_fn_calls = 0
+        self.dcache_flushes = []
 
         # Map program + postboot + stack + image struct + scratch
         self.uc.mem_map(0x03E80000, 0x00A00000)  # 0x03E80000..0x04880000
@@ -94,7 +101,7 @@ class V4Harness:
         self.uc.mem_write(GX9_KEY_PUB,  struct.pack("<I", GX9_KEY_PUB_ORIG))
 
         # Stub ARM/Thumb helpers with simple bx lr (or hooked)
-        for addr in (IRQ_LOCK, IRQ_REST, DC_CLEAN, IC_ALL, GX9_ISP_WB1_FN, FW_FOPEN, FW_FCLOSE, FW_FREAD, FW_FSIZE, FW_MEMCPY):
+        for addr in (IRQ_LOCK, IRQ_REST, DC_CINV, DC_CLEAN, IC_ALL, GX9_ISP_WB1_FN, GRAIN_BLUR_FN, GRAIN_BLEND_FN, FW_FOPEN, FW_FCLOSE, FW_FREAD, FW_FSIZE, FW_MEMCPY):
             self.uc.mem_write(addr, b"\x70\x47")  # bx lr
 
         self.uc.hook_add(UC_HOOK_CODE, self._on_code)
@@ -115,6 +122,18 @@ class V4Harness:
             uc.reg_write(UC_ARM_REG_R0, 0x13)
             uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
         elif a in (IRQ_REST, DC_CLEAN, IC_ALL):
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        elif a == DC_CINV:
+            self.dcache_flushes.append((uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1)))
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        elif a == GRAIN_BLUR_FN:
+            self.blur_fn_calls += 1
+            self.blur_fn_last_r0 = uc.reg_read(UC_ARM_REG_R0)
+            uc.reg_write(UC_ARM_REG_R0, 0x55)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        elif a == GRAIN_BLEND_FN:
+            self.blend_fn_calls += 1
+            uc.reg_write(UC_ARM_REG_R0, 1)
             uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
         elif a == GX9_ISP_WB1_FN:
             self.wb1_calls += 1
@@ -198,7 +217,7 @@ def main():
     # V1: 0 VFP/NEON static audit + GXLD v4.0 header
     magic, api_ver = struct.unpack_from("<II", bin_data, 0)
     assert magic == 0x444C5847, f"Bad GXLD magic {magic:#x}"
-    assert api_ver == 0x00010046, f"Bad GXLD api_ver {api_ver:#x}"
+    assert api_ver == 0x00010052, f"Bad GXLD api_ver {api_ver:#x}"
     md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
     vfp_hits = []
     # Scan executable .text range up to .rodata (first symbol in .rodata or full scan skipping data)
@@ -352,8 +371,8 @@ def main():
     out_y = list(h.uc.mem_read(dst_y, 32 * 16))
     mean_y = sum(out_y) / len(out_y)
     spread = max(out_y) - min(out_y)
-    assert 118.0 <= mean_y <= 138.0 and spread >= 20, f"Unexpected grain stats: mean={mean_y:.1f}, spread={spread}"
-    print(f"[PASS] V9: G9 3x3 Film Grain engine verified (32x16 mid-gray -> mean={mean_y:.1f}, spread={spread})")
+    assert 122.0 <= mean_y <= 134.0 and 15 <= spread <= 75, f"Unexpected calibrated grain stats: mean={mean_y:.1f}, spread={spread}"
+    print(f"[PASS] V9: Calibrated fast G9 3x3 Film Grain engine verified (32x16 mid-gray -> mean={mean_y:.1f}, spread={spread})")
 
     # V10: Full-screen 35mm Film Canister Shelf UI (gx9_shelf_draw_both + clear)
     view_addr = 0x08026000
@@ -390,7 +409,7 @@ def main():
     h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 0))
     h.call("gx9_grain_on_req", req)
     assert struct.unpack("<I", h.uc.mem_read(req + 0x188, 4))[0] == 0
-    # 2) grain_level = 2 (MED -> variant=2) on normal photo -> kind=2, flag=1, var=2 at +0x188/+0x18c/+0x190
+    # 2) grain_level = 2 (MED) on normal photo -> kind=2, flag=1, var=0 (routes to G9 blend hook @ 0x0403b9fa!)
     h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 2))
     h.call("gx9_grain_on_req", req)
     kind, flag, var = (
@@ -398,8 +417,8 @@ def main():
         struct.unpack("<I", h.uc.mem_read(req + 0x18C, 4))[0],
         struct.unpack("<I", h.uc.mem_read(req + 0x190, 4))[0],
     )
-    assert (kind, flag, var) == (2, 1, 2), f"Expected (2,1,2), got {(kind, flag, var)}"
-    # 3) grain_level = 3 (HIGH -> variant=4) on native effect photo (kind=4) -> NEVER clobber!
+    assert (kind, flag, var) == (2, 1, 0), f"Expected (2,1,0), got {(kind, flag, var)}"
+    # 3) grain_level = 3 (HIGH) on native effect photo (kind=4) -> NEVER clobber!
     h.uc.mem_write(req, b"\x00" * 0x400)
     h.uc.mem_write(req + 0x188, struct.pack("<I", 4))
     h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 3))
@@ -415,13 +434,126 @@ def main():
         struct.unpack("<I", h.uc.mem_read(req + 0x15C, 4))[0],
         struct.unpack("<I", h.uc.mem_read(req + 0x160, 4))[0],
     )
-    assert (k158, f158, v158) == (2, 1, 4), f"Expected (2,1,4) at +0x158, got {(k158, f158, v158)}"
+    assert (k158, f158, v158) == (2, 1, 0), f"Expected (2,1,0) at +0x158, got {(k158, f158, v158)}"
     # 4) Uninstall restores GX9_GRAIN_SITE cleanly
     h.call("gx9_uninstall_hooks")
     assert struct.unpack("<I", h.uc.mem_read(GX9_GRAIN_SITE, 4))[0] == GX9_GRAIN_ORIG
-    print(f"[PASS] V11: All-7 Still-JPEG Grain hooks verified (0x041e0b84 + 0x040f9c4c/0x040fa8b4 +0x158=(2,1,4), guard OK, unhook OK)")
+    print(f"[PASS] V11: G9 3x3 Sharp Still-JPEG Grain hooks verified (0x040fc72c x6 + 0x0403b9fa blend hook, guard OK, unhook OK)")
 
-    print("\nALL 11/11 GX9LDR v4.6 UNICORN TESTS PASSED!")
+    # V12: gx9_skip_blur_tramp dual-guard (armed=1 & level>0 skips; level==0 MUST fall through to 0x0403bd70!)
+    g_armed = syms["g_grain_armed"]
+    h.uc.mem_write(g_armed, struct.pack("<I", 1))
+    h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 2))  # MED
+    h.blur_fn_calls = 0
+    rc_skip = h.call("gx9_skip_blur_tramp", 0xCAFEBABE, 0x11223344)
+    assert rc_skip == 0 and h.blur_fn_calls == 0, f"Expected skip rc=0/calls=0, got rc={rc_skip}, calls={h.blur_fn_calls}"
+    # Now turn grain OFF while g_grain_armed is still stale=1 -> MUST NOT skip native Soft Focus!
+    h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 0))  # OFF
+    rc_pass = h.call("gx9_skip_blur_tramp", 0xCAFEBABE, 0x11223344)
+    assert rc_pass == 0x55 and h.blur_fn_calls == 1 and h.blur_fn_last_r0 == 0xCAFEBABE, (
+        f"Native Soft Focus fallback broken! rc={rc_pass:#x}, calls={h.blur_fn_calls}, r0={h.blur_fn_last_r0:#x}"
+    )
+    print("[PASS] V12: gx9_skip_blur_tramp dual-guard verified (skips when armed&lvl>0, preserves r0 & falls through when lvl==0)")
+
+    # V13: gx9_grain_blend_hook unaligned w<stride padding + 64B-aligned D-cache flush verification
+    rq_addr = 0x08029000
+    ay_addr = 0x0802A010  # intentionally NOT 64B-aligned!
+    ac_addr = 0x0802B010
+    dy_addr = 0x0802C010
+    dc_addr = 0x0802D010
+    w, hh, stride = 60, 8, 64  # w < stride -> 4-byte padding per row
+    h.uc.mem_write(ay_addr, bytes([128] * (hh * stride)))
+    h.uc.mem_write(ac_addr, bytes([0x7A] * (hh * stride)))
+    h.uc.mem_write(dy_addr, bytes([0xCC] * (hh * stride)))  # poison garbage!
+    h.uc.mem_write(dc_addr, bytes([0xCC] * (hh * stride)))  # poison garbage!
+    rq = [0] * 20
+    rq[0], rq[1], rq[2], rq[5], rq[6], rq[10], rq[12], rq[13], rq[19] = (
+        0, w, hh, ay_addr, ac_addr, stride, dy_addr, dc_addr, 0
+    )
+    h.uc.mem_write(rq_addr, struct.pack("<20I", *rq))
+    h.uc.mem_write(g_armed, struct.pack("<I", 1))
+    h.uc.mem_write(g_ldr + 0x108, struct.pack("<I", 2))
+    h.dcache_flushes.clear()
+    rc_bld = h.call("gx9_grain_blend_hook", rq_addr)
+    assert rc_bld == 1, f"gx9_grain_blend_hook returned {rc_bld}"
+    out_dc = bytes(h.uc.mem_read(dc_addr, hh * stride))
+    assert out_dc == bytes([0x7A] * (hh * stride)), "Chroma D_C padding was NOT completely filled!"
+    out_dy = bytes(h.uc.mem_read(dy_addr, hh * stride))
+    for row in range(hh):
+        pad = out_dy[row * stride + w : (row + 1) * stride]
+        assert pad == bytes([128] * (stride - w)), f"Row {row} D_Y padding left garbage: {pad.hex()}"
+    assert len(h.dcache_flushes) == 4, f"Expected 4 D-cache flushes, got {len(h.dcache_flushes)}"
+    for lo, sz in h.dcache_flushes:
+        assert (lo & 63) == 0 and (sz & 63) == 0 and sz >= hh * stride, f"Unaligned D-cache flush: ({lo:#x}, {sz})"
+    print("[PASS] V13: gx9_grain_blend_hook verified (0 padding garbage for w<stride + 4x 64B-aligned D-cache flushes)")
+
+    # V14: Verify blur hook sites patch ONLY 4 pure blur passes and NEVER touch 0x0403b954 (sharp A-DMA)!
+    blur_sites = [
+        (0x0403B696, 0xFB6BF000, True),
+        (0x0403B7B2, 0xFADDF000, True),
+        (0x0403B852, 0xFA8DF000, True),
+        (0x0403B954, 0xFA0CF000, False),  # MUST STAY UNTOUCHED!
+        (0x0403B9D4, 0xF9CCF000, True),
+    ]
+    for addr, orig, _ in blur_sites:
+        h.uc.mem_write(addr, struct.pack("<I", orig))
+    h.call("gx9_install_hooks")
+    for addr, orig, should_patch in blur_sites:
+        got = struct.unpack("<I", h.uc.mem_read(addr, 4))[0]
+        if should_patch:
+            assert got != orig, f"Blur site 0x{addr:08x} was NOT patched!"
+        else:
+            assert got == orig, f"CRITICAL: Sharp A-DMA 0x{addr:08x} WAS PATCHED (0x{got:08x})!"
+    h.call("gx9_uninstall_hooks")
+    for addr, orig, _ in blur_sites:
+        assert struct.unpack("<I", h.uc.mem_read(addr, 4))[0] == orig, f"Site 0x{addr:08x} not restored!"
+    print("[PASS] V14: Blur hook audit verified (4 blur sites patched, 0x0403b954 sharp A-DMA 100% untouched, uninstall clean)")
+
+    # V15: Verify 3D LUT hardware flags sec[0x004] == 0x07 (FULL Y+Cb+Cr, NOT chroma-only 0x05!)
+    sec_addr = 0x0738E50C
+    h.uc.mem_write(sec_addr, b"\x00" * 0xB80)
+    h.uc.mem_write(g_ldr + 0x1C, struct.pack("<I", 1))   # lut_count = 1
+    h.uc.mem_write(g_ldr + 0x40, struct.pack("<I", 1))   # lut_enabled = 1
+    h.uc.mem_write(g_ldr + 0x4C, struct.pack("<I", 1))   # sd_reads = 1
+    h.call("gx9_lut_before", sec_addr)
+    lut_flags = h.uc.mem_read(sec_addr + 4, 1)[0]
+    lut_mode = struct.unpack("<I", h.uc.mem_read(sec_addr + 8, 4))[0]
+    assert lut_flags == 0x07 and lut_mode == 7, f"Expected flags=0x07/mode=7, got flags={lut_flags:#x}/mode={lut_mode}"
+    print("[PASS] V15: 3D LUT flags locked at 0x07 (full Y+Cb+Cr absolute 3D LUT, mode=7)")
+
+    # V16: Large 2x2 cluster grain (L-MD=5) on odd dimensions (w=33, h=17, stride=40) + no OOB + higher spatial corr
+    lg_src = 0x0802E000
+    lg_dst = 0x0802F000
+    lw, lh, lstride = 33, 17, 40
+    h.uc.mem_write(lg_src, bytes([128] * (lh * lstride)))
+    h.uc.mem_write(lg_dst, bytes([0xAA] * (lh * lstride)))
+    sp = 0x08018000 - 16
+    h.uc.mem_write(sp, struct.pack("<4I", lstride, 5, 4, 0x87654321))  # level=5 (L-MD), cls=4 (20MP)
+    h.uc.reg_write(UC_ARM_REG_SP, sp)
+    h.uc.reg_write(UC_ARM_REG_LR, STOP_ADDR | 1)
+    h.uc.reg_write(UC_ARM_REG_CPSR, 0x33)
+    h.uc.reg_write(UC_ARM_REG_R0, lg_src)
+    h.uc.reg_write(UC_ARM_REG_R1, lg_dst)
+    h.uc.reg_write(UC_ARM_REG_R2, lw)
+    h.uc.reg_write(UC_ARM_REG_R3, lh)
+    h.uc.emu_start(syms["gx9_grain_apply_band"] | 1, STOP_ADDR, count=5_000_000)
+    assert h.uc.reg_read(UC_ARM_REG_R0) == 0, "Large grain returned error!"
+    raw_lg = bytes(h.uc.mem_read(lg_dst, lh * lstride))
+    px_lg = []
+    adj_diff_sum = 0
+    for r in range(lh):
+        row_data = raw_lg[r * lstride : r * lstride + lw]
+        pad_data = raw_lg[r * lstride + lw : (r + 1) * lstride]
+        assert pad_data == bytes([0xAA] * (lstride - lw)), f"Large grain wrote OOB into padding at row {r}!"
+        px_lg.extend(row_data)
+        for c in range(lw - 1):
+            adj_diff_sum += abs(row_data[c + 1] - row_data[c])
+    mean_lg = sum(px_lg) / len(px_lg)
+    spread_lg = max(px_lg) - min(px_lg)
+    assert 120.0 <= mean_lg <= 136.0 and 15 <= spread_lg <= 95, f"Unexpected large grain stats: mean={mean_lg:.1f}, spread={spread_lg}"
+    print(f"[PASS] V16: Large 2x2 cluster grain (L-MD) verified on odd 33x17 stride=40 (mean={mean_lg:.1f}, spread={spread_lg}, 0 OOB)")
+
+    print("\nALL 16/16 GX9LDR v5.2 AUDITED UNICORN TESTS PASSED!")
 
 
 if __name__ == "__main__":

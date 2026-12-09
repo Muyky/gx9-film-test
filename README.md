@@ -3,7 +3,7 @@
 本项目旨在将 **GX80/GX85 NOVA 胶片模拟与实时 LUT 体验** 移植/复刻到 **Panasonic Lumix DC-GX9（MC282，固件 v1.5 / `0x0151`）**。
 
 > **核心路线：纯 RAM 动态注入（Zero Flash / Zero EEPROM Writes）**  
-> 本项目**不刷写任何固件分区、不修改 NAND Flash、不改写 EEPROM**。全部载荷通过 USB Service Mode 写入已验证的易失性 RAM 安全空洞（`0x04780000`），**关机或拔电池即 100% 恢复原厂固件**，零变砖风险。当前运行时版本为 **GX9LDR v4.6**。
+> 本项目**不刷写任何固件分区、不修改 NAND Flash、不改写 EEPROM**。全部载荷通过 USB Service Mode 写入已验证的易失性 RAM 安全空洞（`0x04780000`），**关机或拔电池即 100% 恢复原厂固件**，零变砖风险。当前运行时版本为 **GX9LDR v5.2**。
 
 ---
 
@@ -13,44 +13,48 @@
 | :--- | :--- | :--- |
 | **USB 纯 RAM 注入与冷启动引导** | ✅ 已实机验证 | 渐进式安全阶梯（只读校验 → 2B RAM 探针 → 零代码 OSD 绘图 → 完整加载），带地址写白名单与 SHA-256 校验 |
 | **四核 SMP 缓存同步原语** | ✅ 已实机验证 | `DCCMVAC + ICIALLUIS + BPIALLIS + DSB + ISB`，安全动态打补丁 |
-| **9×9×9 硬件 3D LUT（Live View + JPEG）** | ✅ 已实机验证 | `0x0403F31E` 单点 hook，Live View 预览与 Still JPEG 成图双生效 |
+| **9×9×9 硬件 3D LUT（Live View + JPEG）** | ✅ 已实机验证 | `0x0403F31E` 单点 hook，`flags = 0x07` 完整启用 **Y + Cb + Cr** 全通道，Live View 与 JPEG 双生效 |
 | **SD 卡流式胶片包 + `.cube` 直读** | ✅ 已实现 | 支持 `A:\GX9LUTS.BIN`（10 分类 / 319+ 胶片）及机内零浮点解析标准 Adobe/Resolve `.cube`（`N=2..65`） |
 | **硬件 ISP 级联调色（WB / Tone / Chroma）** | ✅ 已实机验证 | `0x0403F042` 挂钩：13-bit 线性 RGB 白平衡、28 段硬件 Tone Curve 预设、4 通道硬件 Chroma 饱和度 |
 | **零闪烁 OSD HUD 与 35mm 胶卷架 UI** | ✅ 已实机验证 | `0x047F9E0C`（`eglSwapBuffers` 前置合成），直写非缓存 OSD0/OSD1；支持紧凑卡片 + 680×380 4-Band 零闪烁胶卷架 |
 | **构图遮罩（Frame Guides）** | ✅ 已实现 | XPan (65:24) / 2.39:1 / 16:9 / 3:2 / 1:1 / 4:5，零闪烁叠绘 |
 | **按键/拨盘接管与原厂菜单静音** | ✅ 已实机验证 | `0x041B5C2C` 选择性吞键 + `0x041B4EE4` 菜单静音 + 看门狗/录影静默窗口保护 |
-| **G9 级 3×3 有机胶片颗粒引擎** | 🧪 实验中 | Zero-FPU 3×3 空间颗粒核 + 中间调权重曲线，已接入 Still JPEG 颗粒挂钩（GX9LDR v4.6） |
+| **G9 级 S/L 6 档有机胶片颗粒引擎** | ✅ 已实现 | Zero-FPU，支持 `S-LO/MD/HI`（3×3 细颗粒）与 `L-LO/MD/HI`（2×2 大颗粒簇），接入 6 处拍照 `is_effect_needed` 入口 + `0x0403B9FA` 混合点并旁路 Soft-Focus 模糊 |
 | **只读 NAND 出厂校准分区备份** | ✅ 已实现 | 仅链接只读逻辑读函数 `0x041FFECE`，含 `postboot3` CRC32 自检，备份 10 个校准分区至 `A:\GX9BKUP.BIN` |
 | **持久化开机自启（刷机路线）** | ⏸️ 暂不采用 | 本仓库坚持纯 RAM 零刷机路线；持久化/救砖研究可参考社区刷机向项目 |
 | **视频 Open Gate / 码率 / 时长解锁** | ⏳ 待规划 | 依赖传感器时序表逆向，暂未实施 |
 
 ---
 
-## 二、当前核心功能（GX9LDR v4.6）
+## 二、当前核心功能（GX9LDR v5.2）
 
 ### 1. 纯 RAM 安全注入与冷启动自举（[gx9_ram_poc.py](tools/gx9_ram_poc.py)）
-- 通过 Lumix Service Mode USB (`0x9b` / `0x9c`) 通信，内置严格写地址白名单，**物理杜绝误写 Flash/EEPROM 或高频热路径**。
+- 通过 Lumix Service Mode USB (`0x9b` / `0x9c`) 通信，内置严格写地址白名单与 **19 项预检指令指纹校验**，**物理杜绝误写 Flash/EEPROM 或高频热路径**。
 - 载荷部署于 `0x04780000`（位于实测验证的 `0x04757800..0x047F0000` 纯 `0xFF` 安全空洞内）。
 - 在 0 Hz 冷点 `0x041B5CA0` 挂载一次性引导（`gx9_cold_bootstrap`）：首次按下实体键时原子自恢复原指令 `0xF920F7FF`、清零 BSS、拉起后台 uITRON 任务并按序安装各功能钩子。
 - 内置 `nova_fs_ok()` 安全门控（录影静默窗口 + SD 卡稳定窗口）与 `GX9BOOT.RUN` 熔断保护。
 
 ### 2. 硬件 3D LUT 与实时配方引擎（[gx9_ldr.c](poc/gx9_ldr.c)、[gx9_cube.c](poc/gx9_cube.c)）
-- 在 Venus Engine AVIO 推送唯一漏斗 `0x0403F31E`（`bl #0x0403E990`）同步注入 9×9×9 YCbCr 硬件 3D LUT（Mode 7 + 8 字节签名 + 双缓冲无锁切换），**Live View 与 JPEG 成图同步生效**。
+- 在 Venus Engine AVIO 推送唯一漏斗 `0x0403F31E`（`bl #0x0403E990`）同步注入 9×9×9 YCbCr 硬件 3D LUT（`flags = 0x07` 完整启用 **Y + Cb + Cr** 全通道、Mode 7 + 8 字节签名 + 双缓冲无锁切换），**Live View 与 JPEG 成图同步生效**。
 - 支持流式读取 `A:\GX9LUTS.BIN` 胶片包，以及直接解析 SD 卡上的自定义 `.cube` 文件（`A:\CUSTOM1..8.CUB`，纯定点 Q16/Q14 三线性重采样，零 FPU）。
-- 实时配方调节：强度（STR 0..100%）、阴影/对比度（SHD/CON）、饱和度（SAT）、色温（WRM）、色调（TNT）、Tone 曲线、构图遮罩；支持最多 32 个收藏夹及 **384 个 LUT 各自独立的配方记忆**，持久化至 `A:\GX9CFG.BIN`。
+- 实时配方调节：强度（STR 0..100%）、阴影/对比度（SHD/CON）、饱和度（SAT）、色温（WRM）、色调（TNT）、Tone 曲线、构图遮罩、颗粒档位；支持最多 32 个收藏夹及 **384 个 LUT 各自独立的配方记忆**，持久化至 `A:\GX9CFG.BIN`。
 
-### 3. 硬件 ISP 级联调色（[gx9_isp.c](poc/gx9_isp.c)）
+### 3. Still JPEG 有机胶片颗粒引擎（[gx9_grain.c](poc/gx9_grain.c)）
+- 挂钩全部 6 处拍照 `is_effect_needed` (`0x040FC72C`) 调用点及机内 RAW 转 JPEG 入口 (`0x041E0B84`)，在 `0x0403B9FA` (`bl #0x0403BAEE`) 接入自研 Zero-FPU 颗粒混合器，并精准旁路 4 处多余的 Soft-Focus 模糊调用（`0x0403B696 / B7B2 / B852 / B9D4`），在不损失画面锐度、不破坏 3D LUT 色彩的前提下输出原生 20MP 胶片颗粒。
+- 提供 **S / L 两大颗粒尺寸 × 3 档强度**（`OFF` / `S-LO` / `S-MD` / `S-HI` / `L-LO` / `L-MD` / `L-HI`）并随配置持久化保存。
+
+### 4. 硬件 ISP 级联调色（[gx9_isp.c](poc/gx9_isp.c)）
 - 挂钩 `0x0403F042`（AVIO 推送前置），将白平衡/曲线/饱和度直接下沉到 Venus Engine 硬件 ISP 寄存器结构，避免纯 3D LUT 软调色带来的精度损失：
   - **13-bit 线性 RGB 白平衡增益**（`image +0x10 / +0x2e / +0x44`）
   - **28 段硬件 Tone Curve / Gamma**（5 套预设：`STOCK` / `FILM S` / `DEEP` / `MATTE` / `PUNCH` + 阴影脚部微调）
   - **4 通道硬件 Chroma 饱和度**（带指纹防二次叠加）
 
-### 4. 零闪烁 HUD、35mm 胶卷架与构图遮罩（[gx9_shelf.c](poc/gx9_shelf.c)、[gx9_ovl.c](poc/gx9_ovl.c)）
+### 5. 零闪烁 HUD、35mm 胶卷架与构图遮罩（[gx9_shelf.c](poc/gx9_shelf.c)、[gx9_ovl.c](poc/gx9_ovl.c)）
 - 挂钩 `0x047F9E0C`（`eglSwapBuffers` 内部，GPU 渲染完成之后、硬件翻页之前），将离屏渲染结果直写非缓存 `OSD0` (`0x19A2C800`) / `OSD1` (`0x19DB0800`)，实现物理零闪烁合成。
 - 提供 3 种视觉形态：取景器顶部紧凑胶囊标签（Pill）、560×124 紧凑 HUD 调节卡片、以及 **680×380 4-Band 零闪烁 35mm 胶卷架视图**（每页 2×4 胶卷筒）。
 - 支持 6 种实时构图遮罩（`XPan 65:24`、`2.39`、`16:9`、`3:2`、`1:1`、`4:5`）。
 
-### 5. 纯只读出厂校准 / NAND 备份（[gx9_nand_backup.c](poc/gx9_nand_backup.c)）
+### 6. 纯只读出厂校准 / NAND 备份（[gx9_nand_backup.c](poc/gx9_nand_backup.c)）
 - 面向未来可能需要刷机研究的用户：仅链接只读逻辑读函数 `0x041FFECE`，**不含任何写/擦除符号**。
 - 先对 `postboot3`（`0x40B80000`, 128 KiB）执行 `"LOAD"` 魔数与 CRC32（`0x989B8927`）强制自检，通过后将 10 个机台独有的出厂校准分区（共 1,920 KiB）流式备份至 `A:\GX9BKUP.BIN`。
 
@@ -69,9 +73,10 @@
 | 按键分发 / 菜单静音 | `0x041B4EE4` | `0xB085B530` |
 | `eglSwapBuffers` OSD 合成点 | `0x047F9E0C` | `0xF85BF044`（`bl #0x0483DEC6`） |
 | 非缓存 OSD0 / OSD1 | `0x19A2C800` / `0x19DB0800` | 1280×720 RGBA，stride `5120`（LCD 映射 864×480） |
-| 3D LUT 唯一硬件推送点 | `0x0403F31E` | `0xFB37F7FF`（`bl #0x0403E990`，`r0 = r4 + 0x14E4`） |
+| 3D LUT 唯一硬件推送点 | `0x0403F31E` | `0xFB37F7FF`（`bl #0x0403E990`，`r0 = r4 + 0x14E4`，`flags=0x07`） |
 | 硬件 ISP 级联前置点 | `0x0403F042` | `0xFA6BF001`（`bl #0x0404051C`，`r0 = image base`） |
-| NAND 逻辑只读接口 | `0x041FFECE` | `gx9_nand_read_logical` |
+| Still JPEG 颗粒混合 / 模糊旁路 | `0x0403B9FA` / `0x040FC72C` | worker `0x0403B572` 颗粒混合点 + 6 处 `is_effect_needed` + 4 处 blur 旁路 |
+| NAND 逻辑只读接口 | `0x041FFECE` | `gx9_nand_read_logical`（Thumb 调用 `0x041FFECF`） |
 
 ---
 
@@ -81,7 +86,7 @@
 gxfilm/
 ├── sdk/                     # DC-GX9 v1.5 固件地址、内核原语与结构体定义 (gx9.h)
 ├── poc/                     # 裸机 ARMv7-A (Zero-FPU) 载荷源码
-│   ├── gx9_ldr.c            # GX9LDR v4.6 主运行时、HUD 与配方引擎
+│   ├── gx9_ldr.c            # GX9LDR v5.2 主运行时、HUD 与配方引擎
 │   ├── gx9_tramp.S          # Thumb 跳板与四核 SMP ICIALLUIS 缓存同步
 │   ├── gx9_isp.c / .h       # 硬件 13-bit WB / 28 段 Tone Curve / 4 通道 Chroma
 │   ├── gx9_cube.c / .h      # 流式 .cube 3D LUT 解析器

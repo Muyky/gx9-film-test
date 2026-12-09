@@ -45,8 +45,31 @@ ISP_SITE        = 0x0403F042
 ISP_SITE_ORIG   = 0xFA6BF001
 GRAIN_SITE      = 0x041E0B84
 GRAIN_SITE_ORIG = 0xFA07F7FF
+GRAIN_BLD_SITE  = 0x0403B9FA
+GRAIN_BLD_ORIG  = 0xF878F000
 KEY_PUB_SITE    = 0x041B4EE4
 KEY_PUB_ORIG    = 0xB085B530
+PREFLIGHT_SITES = [
+    ("GX9_KEY_SITE",      KEY_SITE,       KEY_SITE_ORIG),
+    ("GX9_COLD_SITE",     COLD_SITE,      COLD_SITE_ORIG),
+    ("GX9_HUD_SITE",      HUD_SITE,       HUD_SITE_ORIG),
+    ("GX9_LUT_SITE",      LUT_SITE,       LUT_SITE_ORIG),
+    ("GX9_ISP_SITE",      ISP_SITE,       ISP_SITE_ORIG),
+    ("GX9_KEY_PUB",       KEY_PUB_SITE,   KEY_PUB_ORIG),
+    ("GX9_GRAIN_SITE",    GRAIN_SITE,     GRAIN_SITE_ORIG),
+    ("GX9_GRAIN_CHK0",    0x040FA398,     0xF9C8F002),
+    ("GX9_GRAIN_CHK1",    0x040FAF2A,     0xFBFFF001),
+    ("GX9_GRAIN_CHK2",    0x040FB114,     0xFB0AF001),
+    ("GX9_GRAIN_CHK3",    0x040FB22A,     0xFA7FF001),
+    ("GX9_GRAIN_CHK4",    0x040FB4DC,     0xF926F001),
+    ("GX9_GRAIN_CHK5",    0x040FB602,     0xF893F001),
+    ("GX9_GRAIN_BLD",     GRAIN_BLD_SITE, GRAIN_BLD_ORIG),
+    ("GX9_GRAIN_BLUR0",   0x0403B696,     0xFB6BF000),
+    ("GX9_GRAIN_BLUR1",   0x0403B7B2,     0xFADDF000),
+    ("GX9_GRAIN_BLUR2",   0x0403B852,     0xFA8DF000),
+    ("GX9_GRAIN_BLUR3_K", 0x0403B954,     0xFA0CF000),
+    ("GX9_GRAIN_BLUR4",   0x0403B9D4,     0xF9CCF000),
+]
 NOVA_BASE       = 0x04780000
 OSD0_UNCACHED   = 0x19A2C800
 OSD_STRIDE      = 5120
@@ -200,33 +223,25 @@ class GX9ServiceUSB:
 def verify_camera_v15(dev: GX9ServiceUSB, require_clean_slack: bool = True) -> None:
     model = dev.read_bytes(MODEL_STR_ADDR, 8).split(b"\x00", 1)[0].decode("ascii", "replace")
     ver = struct.unpack("<H", dev.read_bytes(VER_WORD_ADDR, 2))[0]
-    key_op = dev.read_u32(KEY_SITE)
-    cold_op = dev.read_u32(COLD_SITE)
-    hud_op = dev.read_u32(HUD_SITE)
-    lut_op = dev.read_u32(LUT_SITE)
-    isp_op = dev.read_u32(ISP_SITE)
-    grain_op = dev.read_u32(GRAIN_SITE)
-    pub_op = dev.read_u32(KEY_PUB_SITE)
     slack = dev.read_bytes(NOVA_BASE, 4096)
     slack_ff = all(b == 0xFF for b in slack)
 
-    print(f"  Model         : {model} (expect DC-GX9)")
-    print(f"  Version word  : 0x{ver:04x} (expect 0x0151 = v1.5)")
-    print(f"  GX9_KEY_SITE  : 0x{key_op:08x} (expect 0x{KEY_SITE_ORIG:08x})")
-    print(f"  GX9_COLD_SITE : 0x{cold_op:08x} (expect 0x{COLD_SITE_ORIG:08x})")
-    print(f"  GX9_HUD_SITE  : 0x{hud_op:08x} (expect 0x{HUD_SITE_ORIG:08x})")
-    print(f"  GX9_LUT_SITE  : 0x{lut_op:08x} (expect 0x{LUT_SITE_ORIG:08x})")
-    print(f"  GX9_ISP_SITE  : 0x{isp_op:08x} (expect 0x{ISP_SITE_ORIG:08x})")
-    print(f"  GX9_GRAIN_SITE: 0x{grain_op:08x} (expect 0x{GRAIN_SITE_ORIG:08x})")
-    print(f"  GX9_KEY_PUB   : 0x{pub_op:08x} (expect 0x{KEY_PUB_ORIG:08x})")
-    print(f"  NOVA_BASE 4K  : {'100% 0xFF (clean)' if slack_ff else 'NON-0xFF!'}")
+    print(f"  Model           : {model} (expect DC-GX9)")
+    print(f"  Version word    : 0x{ver:04x} (expect 0x0151 = v1.5)")
+    mismatches = []
+    for name, addr, exp in PREFLIGHT_SITES:
+        got = dev.read_u32(addr)
+        ok = (got == exp)
+        if not ok:
+            mismatches.append((name, addr, got, exp))
+        print(f"  {name:16s}: 0x{got:08x} (expect 0x{exp:08x}) {'OK' if ok else 'MISMATCH!'}")
+    print(f"  NOVA_BASE 4K    : {'100% 0xFF (clean)' if slack_ff else 'NON-0xFF!'}")
 
     if model != "DC-GX9" or ver != 0x0151:
         raise SystemExit("STOP: Camera is not DC-GX9 v1.5 (0x0151). Nothing written.")
-    if (key_op != KEY_SITE_ORIG or cold_op != COLD_SITE_ORIG or hud_op != HUD_SITE_ORIG or
-        lut_op != LUT_SITE_ORIG or isp_op != ISP_SITE_ORIG or grain_op != GRAIN_SITE_ORIG or
-        pub_op != KEY_PUB_ORIG):
-        raise SystemExit("STOP: Hook site opcode mismatch. Nothing written.")
+    if mismatches:
+        names = ", ".join(m[0] for m in mismatches)
+        raise SystemExit(f"STOP: Hook site opcode mismatch ({names}). Nothing written.")
     if require_clean_slack and not slack_ff:
         raise SystemExit("STOP: NOVA_BASE (0x04780000) is not pure 0xFF. Nothing written.")
 

@@ -246,42 +246,62 @@ static inline int gx9_st_plain_liveview(void) { return gx9_st_cam_mode() == 1 &&
 #define GX9_OSD_STRIDE          5120u                 /* 1280 * 4 bytes — 100% identical to GX80! */
 
 /* ---- Verified Native Still JPEG Film Grain Hooks (DC-GX9 v1.5 program.bin @ base 0x03e80000) ----
- * Covers ALL 3 still JPEG development pipelines feeding 0x0420a160 -> 0x0403b0a4 -> worker 0x0403b572 -> 0x0403baee:
- *   1. 0x040f9c4c (single/main still JPEG, callers 0x040fa3b0/0x040fb138/0x040fb502): req+0x158/15c/160
- *   2. 0x040fa8b4 (burst/alt still JPEG,   callers 0x040faf70/0x040fb260/0x040fb624): req+0x158/15c/160
- *   3. 0x041dff96 (playback/RAW-dev JPEG,  caller  0x041e0b84):                       req+0x188/18c/190
- * Only activates when grain_level > 0 and native kind == 0 (never clobbers native filters or RAW!).
+ * Every normal still JPEG capture calls 0x040fc72c(r0 = req) ("is_effect_needed") BEFORE choosing
+ * between the fast-path JPEG encoder and the effect/grain pipeline (0x040f9c4c / 0x040fa8b4 ->
+ * 0x0420a160 -> 0x0403b0a4 -> worker 0x0403b572 -> 0x0403baee IPC 0x8102 grain blend @ 0x0458f7f2).
+ * Hooking all 6 callers of 0x040fc72c (plus 0x041e0b84 for playback/RAW-dev) stamps req+0x158=2,
+ * +0x15c=1, +0x160=variant (0=25%, 2=50%, 4=75%) right before 0x040fc72c checks [req+0x158],
+ * routing the shot cleanly into Panasonic's native grain stage while keeping all 3D LUT colors intact!
  */
-#define GX9_GRAIN_SITE          0x041e0b84u           /* Hook site: bl #0x041dff96 (req+0x188/18c/190) */
+#define GX9_GRAIN_SITE          0x041e0b84u           /* Playback/RAW-dev: bl #0x041dff96 (req+0x188/18c/190) */
 #define GX9_GRAIN_SITE_ORIG     0xfa07f7ffu
 #define GX9_GRAIN_ORIG_FN       0x041dff96u
 #define GX9_GRAIN_REQ_KIND_OFF  0x0188u
 #define GX9_GRAIN_REQ_FLAG_OFF  0x018cu
 #define GX9_GRAIN_REQ_VAR_OFF   0x0190u
 
-#define GX9_GRAIN_F9_FN         0x040f9c4cu           /* Main still JPEG pipeline (req+0x158/15c/160) */
-#define GX9_GRAIN_F9_SITE0      0x040fa3b0u
-#define GX9_GRAIN_F9_ORIG0      0xfc4cf7ffu
-#define GX9_GRAIN_F9_SITE1      0x040fb138u
-#define GX9_GRAIN_F9_ORIG1      0xfd88f7feu
-#define GX9_GRAIN_F9_SITE2      0x040fb502u
-#define GX9_GRAIN_F9_ORIG2      0xfba3f7feu
-
-#define GX9_GRAIN_FA_FN         0x040fa8b4u           /* Burst/alt still JPEG pipeline (req+0x158/15c/160) */
-#define GX9_GRAIN_FA_SITE0      0x040faf70u
-#define GX9_GRAIN_FA_ORIG0      0xfca0f7ffu
-#define GX9_GRAIN_FA_SITE1      0x040fb260u
-#define GX9_GRAIN_FA_ORIG1      0xfb28f7ffu
-#define GX9_GRAIN_FA_SITE2      0x040fb624u
-#define GX9_GRAIN_FA_ORIG2      0xf946f7ffu
+#define GX9_GRAIN_CHK_FN        0x040fc72cu           /* is_effect_needed(req): checks [req+0x158] & [req+0x23c] */
+#define GX9_GRAIN_CHK_SITE0     0x040fa398u           /* -> 0x040f9c4c */
+#define GX9_GRAIN_CHK_ORIG0     0xf9c8f002u
+#define GX9_GRAIN_CHK_SITE1     0x040faf2au           /* -> 0x040fa8b4 */
+#define GX9_GRAIN_CHK_ORIG1     0xfbfff001u
+#define GX9_GRAIN_CHK_SITE2     0x040fb114u           /* -> 0x040f9c4c */
+#define GX9_GRAIN_CHK_ORIG2     0xfb0af001u
+#define GX9_GRAIN_CHK_SITE3     0x040fb22au           /* -> 0x040fa8b4 */
+#define GX9_GRAIN_CHK_ORIG3     0xfa7ff001u
+#define GX9_GRAIN_CHK_SITE4     0x040fb4dcu           /* -> 0x040f9c4c */
+#define GX9_GRAIN_CHK_ORIG4     0xf926f001u
+#define GX9_GRAIN_CHK_SITE5     0x040fb602u           /* -> 0x040fa8b4 */
+#define GX9_GRAIN_CHK_ORIG5     0xf893f001u
 
 #define GX9_GRAIN_158_KIND_OFF  0x0158u
 #define GX9_GRAIN_158_FLAG_OFF  0x015cu
 #define GX9_GRAIN_158_VAR_OFF   0x0160u
+#define GX9_GRAIN_158_ALT_OFF   0x023cu
 
-#define GX9_GRAIN_BLEND_SITE    0x0403b9fau           /* Optional G9 3x3 band blend site: bl #0x0403baee */
+#define GX9_GRAIN_BLEND_SITE    0x0403b9fau           /* G9 3x3 band blend site: bl #0x0403baee */
 #define GX9_GRAIN_BLEND_ORIG    0xf878f000u
 #define GX9_GRAIN_BLEND_FN      0x0403baeeu
+
+/* 4 pure Soft-Focus blur passes (bl #0x0403bd70) inside worker 0x0403b572:
+ *   SITE0 (0x0403b696): 1/2 downsample for blur   -> SAFE TO SKIP
+ *   SITE1 (0x0403b7b2): multi-pass Gaussian blur  -> SAFE TO SKIP
+ *   SITE2 (0x0403b852): upsample blur to out_Y/C  -> SAFE TO SKIP
+ *   SITE3 (0x0403b954): sharp A_Y/A_C strip DMA   -> MUST KEEP! (do NOT hook!)
+ *   SITE4 (0x0403b9d4): blurred D_Y/D_C strip DMA -> SAFE TO SKIP (blend hook fills full D_Y/D_C)
+ *   (0x0403ba6c):       final D_Y/D_C writeback   -> MUST KEEP!
+ */
+#define GX9_GRAIN_BLUR_FN       0x0403bd70u
+#define GX9_GRAIN_BLUR_SITE0    0x0403b696u
+#define GX9_GRAIN_BLUR_ORIG0    0xfb6bf000u
+#define GX9_GRAIN_BLUR_SITE1    0x0403b7b2u
+#define GX9_GRAIN_BLUR_ORIG1    0xfaddf000u
+#define GX9_GRAIN_BLUR_SITE2    0x0403b852u
+#define GX9_GRAIN_BLUR_ORIG2    0xfa8df000u
+#define GX9_GRAIN_BLUR_SITE3_KEEP 0x0403b954u         /* MUST KEEP: sharp A_Y/A_C DMA! */
+#define GX9_GRAIN_BLUR_ORIG3    0xfa0cf000u
+#define GX9_GRAIN_BLUR_SITE4    0x0403b9d4u
+#define GX9_GRAIN_BLUR_ORIG4    0xf9ccf000u
 
 /* ---- Remaining Targets for Deeper Offline RE ----
  * - Key scan loop hook site (KEY_SCAN / KEY_SITE) around GX9_KEY_STATE_BASE (0x05ec6eb4)

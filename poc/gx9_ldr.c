@@ -44,7 +44,7 @@ typedef signed short i16;
 #define RUN_PATH_SD     "A:\\GX9BOOT.RUN"
 
 #define GXLD_MAGIC      0x444c5847u /* "GXLD" */
-#define GXLD_API_VER    0x00010046u /* API v1, GX9LDR v4.6 (All-7 Still-JPEG Grain Sites + Zero-Flicker Band Shelf) */
+#define GXLD_API_VER    0x00010052u /* API v1, GX9LDR v5.2 (0x07 Y+Cb+Cr 3D LUT + S/L Grain + CFG Persist) */
 #define FUSE_MAGIC      0x52395847u /* "GX9R" */
 #define FUSE_MAX_FAILS  3u
 #define READY_STABLE_MS 600u
@@ -66,8 +66,9 @@ extern void gx9_hud_tramp(void);
 extern void gx9_lut_tramp(void);
 extern void gx9_isp_tramp(void);
 extern void gx9_grain_tramp(void);
-extern void gx9_grain_f9_tramp(void);
-extern void gx9_grain_fa_tramp(void);
+extern void gx9_grain_chk_tramp(void);
+extern void gx9_grain_blend_tramp(void);
+extern void gx9_skip_blur_tramp(void);
 extern void gx9_cold_bootstrap(void);
 extern void gx9_icache_sync_smp(u32 addr, u32 bytes);
 extern u32  __bss_start[];
@@ -158,8 +159,8 @@ typedef struct {
     u32 key_mute_active;  /* 1 = GX9_KEY_DISPATCH_FN (0x041b4ee4) muted while HUD open */
     u32 ovl_mode;         /* 0=OFF, 1=XPAN, 2=2.39, 3=16:9, 4=3:2, 5=1:1, 6=4:5 */
     u32 shelf_mode;       /* 0=compact HUD card, 1=full 35mm film canister shelf */
-    u32 grain_level;      /* 0=OFF, 1=LOW(25%), 2=MED(50%), 3=HIGH(75%) */
-    u32 grain_hook_ok;    /* 1 = still JPEG grain hook installed at GX9_GRAIN_SITE (0x04260d00) */
+    u32 grain_level;      /* 0=OFF, 1..3=S-LO/S-MD/S-HI (fine), 4..6=L-LO/L-MD/L-HI (large) */
+    u32 grain_hook_ok;    /* count of installed still JPEG grain hooks (12 = all ok) */
     u32 grain_shots;      /* total still JPEG shots with film grain injected */
 } gx9_ldr_state_t;
 
@@ -262,8 +263,9 @@ int gx9_nova_fs_ok(void)
     return 1;
 }
 
-/* Forward declaration for watchdog failsafe unmute */
+/* Forward declarations for watchdog failsafe unmute & grain uninstall */
 static void gx9_set_key_mute(int enable);
+extern volatile u32 g_grain_armed;
 
 /* ---- 2. 100 Hz Key/Dial Filter (called from gx9_key_tramp) ---- */
 void gx9_key_after(u8 *evt)
@@ -588,7 +590,8 @@ static int gx9_save_cfg_to_sd(void)
     g_cfg_io.version     = CFG_VER;
     g_cfg_io.active_slot = (u16)g_ldr.active_slot;
     g_cfg_io.active_cat  = (u16)g_ldr.active_cat;
-    g_cfg_io.lut_enabled = (u8)g_ldr.lut_enabled;
+    g_cfg_io.lut_enabled = (u8)((g_ldr.lut_enabled ? 1u : 0u) | ((g_ldr.ovl_mode & 0x7u) << 4));
+    g_cfg_io.reserved0   = (u8)((g_ldr.grain_level & 0x7u) | ((g_ldr.tone_preset & 0x7u) << 3));
     g_cfg_io.fav_count   = (u16)g_ldr.fav_count;
     for (u32 i = 0u; i < g_ldr.fav_count && i < MAX_FAVS; i++) g_cfg_io.favs[i] = g_favs[i];
     fw_memcpy(g_cfg_io.recipes, g_recipes, sizeof(g_recipes));
@@ -735,7 +738,6 @@ static void gx9_render_card_offscreen(void)
     /* Recipe Parameter Bar (STR / SHD / SAT / WRM / TNT / G:Curve / M:Mask / N:Grain) */
     card_fill_rect(20u, 70u, 524u, 22u, bar_bg);
     static const char * const labels[8] = { "S:", "D:", "C:", "W:", "T:", "G:", "M:", "N:" };
-    static const char * const grn_names[4] = { "OFF", "LOW", "MED", "HIGH" };
     int vals[8] = {
         (int)g_strength, (int)g_contrast, (int)g_sat, (int)g_warmth, (int)g_tint,
         (int)g_ldr.tone_preset, (int)g_ldr.ovl_mode, (int)g_ldr.grain_level
@@ -751,7 +753,7 @@ static void gx9_render_card_offscreen(void)
         if (i == 0u)      { p = append_u32(p, (u32)vals[0]); *p++ = '%'; }
         else if (i == 5u) { const char *tn = gx9_tone_preset_name((u32)vals[5]); for (u32 k = 0u; k < 4u && tn[k] && tn[k] != ' '; k++) *p++ = tn[k]; }
         else if (i == 6u) { const char *mn = gx9_ovl_name((u32)vals[6]); while (*mn) *p++ = *mn++; }
-        else if (i == 7u) { const char *gn = grn_names[(u32)vals[7] & 3u]; while (*gn) *p++ = *gn++; }
+        else if (i == 7u) { const char *gn = gx9_grain_name((u32)vals[7]); while (*gn) *p++ = *gn++; }
         else              { p = append_signed(p, vals[i]); }
         *p = '\0';
         u32 tc = sel ? dark : ((i == 0u ? vals[0] != 100 : vals[i] != 0) ? white : muted);
@@ -980,17 +982,23 @@ int gx9_install_hooks(void)
         patch_u32(GX9_ISP_SITE, insn);
         g_ldr.isp_hook_ok = 1u;
     }
-    static const struct { u32 site; u32 orig; void (*tramp)(void); } grn_sites[7] = {
-        { GX9_GRAIN_SITE,     GX9_GRAIN_SITE_ORIG, gx9_grain_tramp    },
-        { GX9_GRAIN_F9_SITE0, GX9_GRAIN_F9_ORIG0,  gx9_grain_f9_tramp },
-        { GX9_GRAIN_F9_SITE1, GX9_GRAIN_F9_ORIG1,  gx9_grain_f9_tramp },
-        { GX9_GRAIN_F9_SITE2, GX9_GRAIN_F9_ORIG2,  gx9_grain_f9_tramp },
-        { GX9_GRAIN_FA_SITE0, GX9_GRAIN_FA_ORIG0,  gx9_grain_fa_tramp },
-        { GX9_GRAIN_FA_SITE1, GX9_GRAIN_FA_ORIG1,  gx9_grain_fa_tramp },
-        { GX9_GRAIN_FA_SITE2, GX9_GRAIN_FA_ORIG2,  gx9_grain_fa_tramp },
+    static const struct { u32 site; u32 orig; void (*tramp)(void); } grn_sites[12] = {
+        { GX9_GRAIN_SITE,       GX9_GRAIN_SITE_ORIG,  gx9_grain_tramp       },
+        { GX9_GRAIN_CHK_SITE0,  GX9_GRAIN_CHK_ORIG0,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_CHK_SITE1,  GX9_GRAIN_CHK_ORIG1,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_CHK_SITE2,  GX9_GRAIN_CHK_ORIG2,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_CHK_SITE3,  GX9_GRAIN_CHK_ORIG3,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_CHK_SITE4,  GX9_GRAIN_CHK_ORIG4,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_CHK_SITE5,  GX9_GRAIN_CHK_ORIG5,  gx9_grain_chk_tramp   },
+        { GX9_GRAIN_BLEND_SITE, GX9_GRAIN_BLEND_ORIG, gx9_grain_blend_tramp },
+        { GX9_GRAIN_BLUR_SITE0, GX9_GRAIN_BLUR_ORIG0, gx9_skip_blur_tramp   },
+        { GX9_GRAIN_BLUR_SITE1, GX9_GRAIN_BLUR_ORIG1, gx9_skip_blur_tramp   },
+        { GX9_GRAIN_BLUR_SITE2, GX9_GRAIN_BLUR_ORIG2, gx9_skip_blur_tramp   },
+        /* KEEP GX9_GRAIN_BLUR_SITE3 (0x0403b954): it is the hardware DMA that populates sharp A_Y/A_C! */
+        { GX9_GRAIN_BLUR_SITE4, GX9_GRAIN_BLUR_ORIG4, gx9_skip_blur_tramp   },
     };
     u32 g_ok = 0u;
-    for (u32 i = 0u; i < 7u; i++) {
+    for (u32 i = 0u; i < 12u; i++) {
         if (*(volatile u32 *)grn_sites[i].site == grn_sites[i].orig &&
             encode_thumb2_bl(grn_sites[i].site, (u32)grn_sites[i].tramp, &insn)) {
             patch_u32(grn_sites[i].site, insn);
@@ -1020,20 +1028,26 @@ int gx9_uninstall_hooks(void)
         patch_u32(GX9_ISP_SITE, GX9_ISP_SITE_ORIG);
         g_ldr.isp_hook_ok = 0u;
     }
-    static const struct { u32 site; u32 orig; } grn_origs[7] = {
-        { GX9_GRAIN_SITE,     GX9_GRAIN_SITE_ORIG },
-        { GX9_GRAIN_F9_SITE0, GX9_GRAIN_F9_ORIG0  },
-        { GX9_GRAIN_F9_SITE1, GX9_GRAIN_F9_ORIG1  },
-        { GX9_GRAIN_F9_SITE2, GX9_GRAIN_F9_ORIG2  },
-        { GX9_GRAIN_FA_SITE0, GX9_GRAIN_FA_ORIG0  },
-        { GX9_GRAIN_FA_SITE1, GX9_GRAIN_FA_ORIG1  },
-        { GX9_GRAIN_FA_SITE2, GX9_GRAIN_FA_ORIG2  },
+    static const struct { u32 site; u32 orig; } grn_origs[12] = {
+        { GX9_GRAIN_SITE,       GX9_GRAIN_SITE_ORIG  },
+        { GX9_GRAIN_CHK_SITE0,  GX9_GRAIN_CHK_ORIG0  },
+        { GX9_GRAIN_CHK_SITE1,  GX9_GRAIN_CHK_ORIG1  },
+        { GX9_GRAIN_CHK_SITE2,  GX9_GRAIN_CHK_ORIG2  },
+        { GX9_GRAIN_CHK_SITE3,  GX9_GRAIN_CHK_ORIG3  },
+        { GX9_GRAIN_CHK_SITE4,  GX9_GRAIN_CHK_ORIG4  },
+        { GX9_GRAIN_CHK_SITE5,  GX9_GRAIN_CHK_ORIG5  },
+        { GX9_GRAIN_BLEND_SITE, GX9_GRAIN_BLEND_ORIG },
+        { GX9_GRAIN_BLUR_SITE0, GX9_GRAIN_BLUR_ORIG0 },
+        { GX9_GRAIN_BLUR_SITE1, GX9_GRAIN_BLUR_ORIG1 },
+        { GX9_GRAIN_BLUR_SITE2, GX9_GRAIN_BLUR_ORIG2 },
+        { GX9_GRAIN_BLUR_SITE4, GX9_GRAIN_BLUR_ORIG4 },
     };
-    for (u32 i = 0u; i < 7u; i++) {
+    for (u32 i = 0u; i < 12u; i++) {
         if (*(volatile u32 *)grn_origs[i].site != grn_origs[i].orig) {
             patch_u32(grn_origs[i].site, grn_origs[i].orig);
         }
     }
+    g_grain_armed = 0u;
     g_ldr.grain_hook_ok = 0u;
     return 1;
 }
@@ -1138,7 +1152,13 @@ static void gx9_load_cfg_from_sd(void)
         recipe_load_for_slot(g_ldr.active_slot);
         gx9_stream_lut_blob(g_ldr.active_slot);
     }
-    g_ldr.lut_enabled = g_cfg_io.lut_enabled ? 1u : 0u;
+    g_ldr.lut_enabled = (g_cfg_io.lut_enabled & 1u) ? 1u : 0u;
+    u32 saved_ovl = (u32)((g_cfg_io.lut_enabled >> 4) & 0x7u);
+    u32 saved_grn = (u32)(g_cfg_io.reserved0 & 0x7u);
+    u32 saved_tp  = (u32)((g_cfg_io.reserved0 >> 3) & 0x7u);
+    g_ldr.ovl_mode    = (saved_ovl < GX9_OVL_COUNT) ? saved_ovl : 0u;
+    g_ldr.grain_level = (saved_grn < GX9_GRAIN_COUNT) ? saved_grn : 0u;
+    g_ldr.tone_preset = (saved_tp  < GX9_TONE_PRESET_COUNT) ? saved_tp : 0u;
 }
 
 int gx9_load_luts_from_sd(const char *path)
@@ -1245,7 +1265,7 @@ void gx9_lut_before(u8 *sec)
     }
 
     const gx9_lut_blob_t *b = &g_lut_buf[g_active_buf & 1u];
-    sec[0x004u]            = 0x05u;   /* Hardware 3D LUT enable flags (bit0 + bit2) */
+    sec[0x004u]            = 0x07u;   /* Hardware 3D LUT enable flags (bit0 + bit1 = FULL Y+Cb+Cr absolute 3D LUT!) */
     *(u16 *)(sec + 0x006u) = 0u;
     *(u32 *)(sec + 0x008u) = 7u;      /* Mode 7 = custom 9x9x9 3D LUT */
     fw_memcpy(sec + 0x00cu, b->nodes, 729u * 4u);
@@ -1256,17 +1276,34 @@ void gx9_lut_before(u8 *sec)
     g_ldr.lut_pushes++;
 }
 
-/* ---- 8b. Native Still JPEG Film Grain Hooks (all 3 still JPEG pipelines!) ---- */
+/* ---- 8b. G9-Class 3x3 Sharp Still JPEG Film Grain Hooks ---- */
+volatile u32 g_grain_armed;
+static u32 g_grain_band_seq;
+
+u32 gx9_grain_can_skip(void)
+{
+    u32 lvl = g_ldr.grain_level;
+    return (g_grain_armed != 0u && lvl >= 1u && lvl < GX9_GRAIN_COUNT) ? 1u : 0u;
+}
+
+static inline void gx9_dcache_flush_aligned(void *p, u32 n)
+{
+    if (!p || n == 0u) return;
+    u32 lo = (u32)p & ~63u;
+    u32 hi = ((u32)p + n + 63u) & ~63u;
+    dcache_clean_invalidate((void *)lo, hi - lo);
+}
+
 static void gx9_grain_stamp(u8 *req, u32 kind_off, u32 flag_off, u32 var_off)
 {
     u32 lvl = g_ldr.grain_level;
-    if (!req || lvl == 0u || lvl > 3u) return;
+    if (!req || lvl == 0u || lvl >= GX9_GRAIN_COUNT) { g_grain_armed = 0u; return; }
     /* Safety guard: NEVER override if the shot already has a native Panasonic creative effect! */
-    if (*(volatile u32 *)(req + kind_off) != 0u) return;
-    static const u8 var_tbl[4] = { 0u, 0u, 2u, 4u }; /* LOW=25%, MED=50%, HIGH=75% */
-    *(volatile u32 *)(req + kind_off) = 2u; /* kind 2 = native Rough-Mono / Grain stage */
-    *(volatile u32 *)(req + flag_off) = 1u; /* flag = 1 */
-    *(volatile u32 *)(req + var_off)  = (u32)var_tbl[lvl];
+    if (*(volatile u32 *)(req + kind_off) != 0u) { g_grain_armed = 0u; return; }
+    *(volatile u32 *)(req + kind_off) = 2u; /* route shot through worker 0x0403b572 -> 0x0403b9fa */
+    *(volatile u32 *)(req + flag_off) = 1u;
+    *(volatile u32 *)(req + var_off)  = 0u; /* fallback weight 25% if blend hook skipped */
+    g_grain_armed = 1u;
     g_ldr.grain_shots++;
 }
 
@@ -1277,7 +1314,79 @@ void gx9_grain_on_req(u8 *req)
 
 void gx9_grain_on_req_158(u8 *req)
 {
+    if (!req) return;
+    /* Guard: skip if shot already has secondary effect at +0x23c */
+    if (*(volatile u32 *)(req + GX9_GRAIN_158_ALT_OFF) != 0u) { g_grain_armed = 0u; return; }
     gx9_grain_stamp(req, GX9_GRAIN_158_KIND_OFF, GX9_GRAIN_158_FLAG_OFF, GX9_GRAIN_158_VAR_OFF);
+}
+
+static inline u8 *gx9_cpu_ptr(u32 a)
+{
+    /* Exact bus->CPU alias conversion verified in GX9 IPC 0x8102 server @ 0x04026f36 */
+    if (a - 0x20000000u < 0x10000000u) return (u8 *)a;
+    if (a < 0x50000000u) return (u8 *)(a & 0x0fffffffu);
+    return (u8 *)((a & 0x0fffffffu) - 0x40000000u);
+}
+
+int gx9_grain_blend_hook(u32 *rq)
+{
+    typedef int (*fw_blend_fn_t)(u32 *rq);
+    u32 lvl = g_ldr.grain_level;
+
+    /* If NOVA grain is OFF or this is a native effect, run stock FW_BLEND(rq) */
+    if (!rq || lvl == 0u || lvl >= GX9_GRAIN_COUNT || !g_grain_armed) {
+        return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
+    }
+
+    u32 fmt    = rq[0];
+    u32 w      = rq[1];
+    u32 h      = rq[2];
+    u32 stride = rq[10];
+    if (fmt == 2u) { stride <<= 1; fmt = 0u; }
+    if (w == 0u || h == 0u || w > 6000u || stride < w) {
+        return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
+    }
+
+    /* Fast path: SKIP redundant IPC 0x8102 Soft-Focus blend AND the 4 pure blur passes!
+     * Handles both full-res still (rq[19]==0) and playback thumbnail (rq[19]==1) cleanly! */
+    u32 ch = (fmt == 0u) ? h : ((h + 1u) >> 1);
+    u8 *ay = gx9_cpu_ptr(rq[5]);
+    u8 *ac = gx9_cpu_ptr(rq[6]);
+    u8 *dy = gx9_cpu_ptr(rq[12]);
+    u8 *dc = gx9_cpu_ptr(rq[13]);
+
+    u32 y_bytes = h * stride;
+    u32 c_bytes = ch * stride;
+    gx9_dcache_flush_aligned(ay, y_bytes);
+    gx9_dcache_flush_aligned(ac, c_bytes);
+
+    /* 1. Fast bulk copy ORIGINAL SHARP chroma A_C -> D_C (full stride incl. alignment padding) */
+    if (ac != dc) {
+        fw_memcpy(dc, ac, c_bytes);
+    }
+
+    /* 2. Apply fast calibrated G9 3x3 organic film grain directly from ORIGINAL SHARP A_Y -> D_Y */
+    if (rq[19] != 0u) {
+        /* Playback thumbnail: fast direct sharp copy (incl. alignment padding) */
+        if (ay != dy) {
+            fw_memcpy(dy, ay, y_bytes);
+        }
+    } else {
+        u32 cls = (w >= 4000u) ? 4u : ((w >= 2500u) ? 3u : 2u);
+        u32 seed = sys_ticks() ^ ((u32)ay) ^ (++g_grain_band_seq * 0x9e3779b9u);
+        gx9_grain_apply_band(ay, dy, w, h, stride, lvl, cls, seed);
+        if (w < stride && ay != dy) {
+            u32 pad = stride - w;
+            for (u32 y = 0u; y < h; y++) {
+                fw_memcpy(dy + y * stride + w, ay + y * stride + w, pad);
+            }
+        }
+    }
+
+    /* 3. Flush 64B-aligned sharp grained D_Y/D_C back to DRAM for hardware JPEG encoder */
+    gx9_dcache_flush_aligned(dy, y_bytes);
+    gx9_dcache_flush_aligned(dc, c_bytes);
+    return 1;
 }
 
 int gx9_apply_lut_slot(u32 slot_idx, u32 keep_fav_cat)
@@ -1423,9 +1532,10 @@ int gx9_ldr_step(void)
                     break;
                 }
                 case 7u: {
-                    int ng = ((int)g_ldr.grain_level + val_delta) % 4;
-                    if (ng < 0) ng += 4;
+                    int ng = ((int)g_ldr.grain_level + val_delta) % (int)GX9_GRAIN_COUNT;
+                    if (ng < 0) ng += (int)GX9_GRAIN_COUNT;
                     g_ldr.grain_level = (u32)ng;
+                    if (g_ldr.grain_level == 0u) g_grain_armed = 0u;
                     break;
                 }
             }
@@ -1443,7 +1553,7 @@ int gx9_ldr_step(void)
         if (do_fav_or_reset) {
             if (g_ldr.ovl_mode != 0u) gx9_ovl_clear_both(g_ldr.ovl_mode);
             g_strength = 100u; g_contrast = 0; g_sat = 0; g_warmth = 0; g_tint = 0;
-            g_ldr.tone_preset = 0u; g_ldr.ovl_mode = 0u; g_ldr.grain_level = 0u;
+            g_ldr.tone_preset = 0u; g_ldr.ovl_mode = 0u; g_ldr.grain_level = 0u; g_grain_armed = 0u;
             if (g_ldr.sd_reads > 0u) gx9_build_graded_lut(); else gx9_sync_isp_state();
             fav_sync_current_recipe();
             g_cfg_dirty = 1u;

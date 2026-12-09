@@ -79,26 +79,41 @@ gx9_grain_tramp:
     movt r12, #0x041d           @ GX9_GRAIN_ORIG_FN | 1 (Thumb)
     bx r12
 
-    .global gx9_grain_f9_tramp
+    .global gx9_grain_chk_tramp
     .thumb_func
-gx9_grain_f9_tramp:
-    @ Replaces "bl #0x040f9c4c" at 0x040fa3b0 / 0x040fb138 / 0x040fb502 (main still JPEG pipeline)
+gx9_grain_chk_tramp:
+    @ Replaces "bl #0x040fc72c" (is_effect_needed) at all 6 still-capture call sites!
+    @ Entry: r0 = still JPEG req struct. Stamps req+0x158=2/+0x15c=1/+0x160=var before 0x040fc72c checks it!
     push {r0-r3, r12, lr}
     bl gx9_grain_on_req_158
     pop {r0-r3, r12, lr}
-    movw r12, #0x9c4d
-    movt r12, #0x040f           @ GX9_GRAIN_F9_FN | 1 (Thumb)
+    movw r12, #0xc72d
+    movt r12, #0x040f           @ GX9_GRAIN_CHK_FN | 1 (Thumb)
     bx r12
 
-    .global gx9_grain_fa_tramp
+    .global gx9_grain_blend_tramp
     .thumb_func
-gx9_grain_fa_tramp:
-    @ Replaces "bl #0x040fa8b4" at 0x040faf70 / 0x040fb260 / 0x040fb624 (burst/alt still JPEG pipeline)
+gx9_grain_blend_tramp:
+    @ Replaces "bl #0x0403baee" at GX9_GRAIN_BLEND_SITE (0x0403b9fa) inside worker 0x0403b572!
+    b gx9_grain_blend_hook
+
+    .global gx9_skip_blur_tramp
+    .thumb_func
+gx9_skip_blur_tramp:
+    @ Replaces the 4 wasted Soft-Focus blur calls (0x0403b696/b7b2/b852/b9d4 -> bl #0x0403bd70)
+    @ inside worker 0x0403b572 (keeping 0x0403b954 sharp A-DMA and 0x0403ba6c final writeback!).
+    @ Checks BOTH g_grain_armed != 0 AND g_ldr.grain_level in 1..3 via gx9_grain_can_skip().
+    @ Note: Thumb-2 POP never alters APSR flags, so r0-r3/r12/lr are preserved verbatim for fallback!
     push {r0-r3, r12, lr}
-    bl gx9_grain_on_req_158
+    bl gx9_grain_can_skip
+    cmp r0, #0
     pop {r0-r3, r12, lr}
-    movw r12, #0xa8b5
-    movt r12, #0x040f           @ GX9_GRAIN_FA_FN | 1 (Thumb)
+    beq 1f
+    movs r0, #0
+    bx lr
+1:
+    movw r12, #0xbd71
+    movt r12, #0x0403           @ GX9_GRAIN_BLUR_FN | 1 (Thumb)
     bx r12
 
     .global gx9_cold_bootstrap
