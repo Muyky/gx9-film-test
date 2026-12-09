@@ -1,0 +1,29 @@
+# Panasonic official firmware & decoded binaries (DO NOT COMMIT)
+firmware/
+dumps/
+cache/
+
+# Cloned / vendored third-party reference repos & upstream NOVA tree
+refs/
+nova/
+
+# Large / copyrighted LUT packs & binary packs
+luts/
+poc/GX9LUTS.BIN
+
+# Third-party Windows driver binaries
+tools/zadig-*.exe
+
+# Build artifacts
+poc/*.bin
+poc/*.elf
+poc/*.o
+poc/*.map
+poc/*.lst
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db
